@@ -1531,6 +1531,53 @@ Content`,
 			expect(packageManager.getInstalledPath("npm:@viniciosrab/pi-claude-bridge@2.0.0", "user")).toBe(packageDir);
 		});
 
+		it("loads packages declared only in the system settings layer", async () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			const packageDir = writeNpmPackage(systemRoot, "sys-ext", "1.0.0", "index.ts");
+			const scopedDir = writeNpmPackage(systemRoot, "@viniciosrab/pi-claude-bridge", "2.0.0", "bridge.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+			const systemSettingsPath = join(tempDir, "system-settings.json");
+			writeFileSync(
+				systemSettingsPath,
+				JSON.stringify({ packages: ["npm:sys-ext", "npm:@viniciosrab/pi-claude-bridge@2.0.0"] }),
+			);
+			settingsManager = SettingsManager.inMemory({}, { systemSettingsPath });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+
+			const installSpy = vi.spyOn(getInternals(), "installParsedSource");
+
+			const result = await packageManager.resolve();
+
+			for (const path of [join(packageDir, "extensions", "index.ts"), join(scopedDir, "extensions", "bridge.ts")]) {
+				const resource = result.extensions.find((r) => r.path === path);
+				expect(resource?.enabled).toBe(true);
+				expect(resource?.metadata.scope).toBe("user");
+			}
+			expect(installSpy).not.toHaveBeenCalled();
+		});
+
+		it("lets a system pin win over a stale user pin of the same scoped package", async () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			const scopedDir = writeNpmPackage(systemRoot, "@viniciosrab/pi-claude-bridge", "2.0.0", "bridge.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+			const systemSettingsPath = join(tempDir, "system-settings.json");
+			writeFileSync(systemSettingsPath, JSON.stringify({ packages: ["npm:@viniciosrab/pi-claude-bridge@2.0.0"] }));
+			settingsManager = SettingsManager.inMemory(
+				{ packages: ["npm:@viniciosrab/pi-claude-bridge@1.0.0"] },
+				{ systemSettingsPath },
+			);
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+
+			const installSpy = vi.spyOn(getInternals(), "installParsedSource");
+
+			const result = await packageManager.resolve();
+
+			expect(result.extensions.filter((r) => r.path.endsWith("bridge.ts")).map((r) => r.path)).toEqual([
+				join(scopedDir, "extensions", "bridge.ts"),
+			]);
+			expect(installSpy).not.toHaveBeenCalled();
+		});
+
 		it("does not use the system root for project scope", () => {
 			const systemRoot = join(tempDir, "system", "node_modules");
 			writeNpmPackage(systemRoot, "system-pkg", "1.0.0", "system.ts");

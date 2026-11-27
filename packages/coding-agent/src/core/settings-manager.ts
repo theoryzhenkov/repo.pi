@@ -6,7 +6,8 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
-import { normalizePath, resolvePath } from "../utils/paths.ts";
+import { parseGitUrl } from "../utils/git.ts";
+import { isLocalPath, normalizePath, resolvePath } from "../utils/paths.ts";
 import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
@@ -148,6 +149,28 @@ function deepMergeSettings(base: Settings, overrides: Settings): Settings {
 	return defaultTools === undefined ? merged : { ...merged, defaultTools };
 }
 
+/** Identity of a package source: npm name without version, git host/path without ref, or the local path. */
+function packageIdentity(pkg: PackageSource): string {
+	const source = typeof pkg === "string" ? pkg : pkg.source;
+	if (source.startsWith("npm:")) {
+		const spec = source.slice("npm:".length).trim();
+		// The version separator is the first "@" after position 0; a leading "@" opens a scope.
+		const versionAt = spec.indexOf("@", 1);
+		return `npm:${versionAt === -1 ? spec : spec.slice(0, versionAt)}`;
+	}
+	if (isLocalPath(source)) {
+		return source;
+	}
+	const git = parseGitUrl(source);
+	return git ? `git:${git.host}/${git.path}` : source;
+}
+
+/** Merge package lists by identity: `higher` entries win, `lower` entries with a new identity are appended. */
+function mergePackagesByIdentity(higher: PackageSource[], lower: PackageSource[]): PackageSource[] {
+	const higherIdentities = new Set(higher.map(packageIdentity));
+	return [...higher, ...lower.filter((pkg) => !higherIdentities.has(packageIdentity(pkg)))];
+}
+
 function parseTimeoutSetting(value: unknown, settingName: string): number | undefined {
 	const timeoutMs = parseHttpIdleTimeoutMs(value);
 	if (timeoutMs !== undefined) {
@@ -163,6 +186,8 @@ export type SettingsScope = "global" | "project";
 
 export interface SettingsManagerCreateOptions {
 	projectTrusted?: boolean;
+	/** Read-only system settings file. Overrides the PI_SYSTEM_SETTINGS environment variable. */
+	systemSettingsPath?: string;
 }
 
 export interface SettingsStorage {
@@ -273,6 +298,7 @@ export class InMemorySettingsStorage implements SettingsStorage {
 
 export class SettingsManager {
 	private storage: SettingsStorage;
+	private systemSettings: Settings;
 	private globalSettings: Settings;
 	private projectSettings: Settings;
 	private settings: Settings;
@@ -289,6 +315,7 @@ export class SettingsManager {
 
 	private constructor(
 		storage: SettingsStorage,
+		initialSystem: Settings,
 		initialGlobal: Settings,
 		initialProject: Settings,
 		globalLoadError: Error | null = null,
@@ -298,6 +325,7 @@ export class SettingsManager {
 		settingsPaths: SettingsPaths = {},
 	) {
 		this.storage = storage;
+		this.systemSettings = initialSystem;
 		this.globalSettings = initialGlobal;
 		this.projectSettings = initialProject;
 		this.projectTrusted = projectTrusted;
@@ -305,7 +333,7 @@ export class SettingsManager {
 		this.projectSettingsLoadError = projectLoadError;
 		this.errors = [...initialErrors];
 		this.settingsPaths = settingsPaths;
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.settings = this.mergeLayers();
 	}
 
 	/** Create a SettingsManager that loads from files */
@@ -335,6 +363,7 @@ export class SettingsManager {
 		settingsPaths: SettingsPaths = {},
 	): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
+		const systemSettings = SettingsManager.loadSystemSettings(options);
 		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
 		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", projectTrusted);
 		const initialErrors: SettingsError[] = [];
@@ -347,6 +376,7 @@ export class SettingsManager {
 
 		return new SettingsManager(
 			storage,
+			systemSettings,
 			globalLoad.settings,
 			projectLoad.settings,
 			globalLoad.error,
@@ -392,6 +422,23 @@ export class SettingsManager {
 			return { settings: SettingsManager.loadFromStorage(storage, scope, projectTrusted), error: null };
 		} catch (error) {
 			return { settings: {}, error: error as Error };
+		}
+	}
+
+	/**
+	 * Load the read-only system layer from `options.systemSettingsPath` or PI_SYSTEM_SETTINGS.
+	 * A missing or unreadable file yields no system settings.
+	 */
+	private static loadSystemSettings(options: SettingsManagerCreateOptions): Settings {
+		const systemPath = options.systemSettingsPath ?? process.env.PI_SYSTEM_SETTINGS?.trim();
+		if (!systemPath) {
+			return {};
+		}
+		try {
+			const content = readFileSync(systemPath, "utf-8");
+			return SettingsManager.migrateSettings(JSON.parse(stripBom(content)));
+		} catch {
+			return {};
 		}
 	}
 
@@ -471,7 +518,7 @@ export class SettingsManager {
 		return settings as Settings;
 	}
 
-	/** A copy of the effective settings: global and project settings merged, with overrides. */
+	/** A copy of the effective settings: system, global and project settings merged, with overrides. */
 	getSettings(): Settings {
 		return structuredClone(this.settings);
 	}
@@ -482,6 +529,11 @@ export class SettingsManager {
 
 	getProjectSettings(): Settings {
 		return structuredClone(this.projectSettings);
+	}
+
+	/** A copy of the read-only system settings layer. */
+	getSystemSettings(): Settings {
+		return structuredClone(this.systemSettings);
 	}
 
 	isProjectTrusted(): boolean {
@@ -500,7 +552,7 @@ export class SettingsManager {
 		if (!trusted) {
 			this.projectSettings = {};
 			this.projectSettingsLoadError = null;
-			this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+			this.settings = this.mergeLayers();
 			return;
 		}
 
@@ -510,7 +562,7 @@ export class SettingsManager {
 		if (projectLoad.error) {
 			this.recordError("project", projectLoad.error);
 		}
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.settings = this.mergeLayers();
 	}
 
 	async reload(): Promise<void> {
@@ -538,7 +590,22 @@ export class SettingsManager {
 			this.recordError("project", projectLoad.error);
 		}
 
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.settings = this.mergeLayers();
+	}
+
+	/**
+	 * Merge system, global, and project settings. Global and project override the system layer, except
+	 * `packages`: system-managed packages win by identity so a stale user pin cannot replace them.
+	 * The system layer is never written.
+	 */
+	private mergeLayers(): Settings {
+		const userSettings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		const merged = deepMergeSettings(this.systemSettings, userSettings);
+		const systemPackages = this.systemSettings.packages;
+		if (systemPackages && systemPackages.length > 0) {
+			merged.packages = mergePackagesByIdentity(systemPackages, userSettings.packages ?? []);
+		}
+		return merged;
 	}
 
 	/** Apply additional overrides on top of current settings */
@@ -643,7 +710,7 @@ export class SettingsManager {
 	}
 
 	private save(): void {
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.settings = this.mergeLayers();
 
 		if (this.globalSettingsLoadError) {
 			return;
@@ -661,7 +728,7 @@ export class SettingsManager {
 	private saveProjectSettings(settings: Settings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
-		this.settings = deepMergeSettings(this.globalSettings, this.projectSettings);
+		this.settings = this.mergeLayers();
 
 		if (this.projectSettingsLoadError) {
 			return;
