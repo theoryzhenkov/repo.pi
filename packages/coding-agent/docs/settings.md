@@ -167,6 +167,31 @@ Resource arrays support glob exclusions with `!pattern`, exact inclusion with `+
 
 The built-in extensions are named `builtin:mcp`, `builtin:llama.cpp`, `builtin:codemode`, and `builtin:tool-search` in `extensions`. They load by default; `-builtin:mcp` disables one. A `+builtin:<name>` or `-builtin:<name>` entry in project settings overrides the user setting. `pi config` lists them under Built-in. `--no-extensions` disables them too, and `-e builtin:<name>` loads one explicitly.
 
+## System settings layer
+
+Set `PI_SYSTEM_SETTINGS` to the path of a JSON settings file to add a read-only layer under the user settings. A distro or Nix configuration uses it to pin packages. Pi never writes to this file. A missing or invalid file is ignored.
+
+```json
+// PI_SYSTEM_SETTINGS
+{
+  "packages": ["npm:pi-provider-umans@1.2.5", "npm:@scope/pi-bridge@2.0.0"]
+}
+
+// <agent-dir>/settings.json
+{
+  "packages": ["npm:pi-provider-umans@1.4.0", "npm:pi-subagents"],
+  "theme": "dark"
+}
+
+// Effective settings
+{
+  "packages": ["npm:pi-provider-umans@1.2.5", "npm:@scope/pi-bridge@2.0.0", "npm:pi-subagents"],
+  "theme": "dark"
+}
+```
+
+Layers apply in the order system, user, project. For most settings the later layer overrides the earlier one. For `packages`, system entries win by package identity, so a stale pin in the user settings cannot replace a system-managed version, and user-only packages are kept. System packages load in the user scope. Pair the layer with `PI_SYSTEM_PACKAGE_ROOT` so Pi finds the pinned versions on disk without installing them. See [System-managed packages](packages.md#system-managed-packages).
+
 ## Updates, telemetry, and warnings
 
 | Setting | Type | Default | Description |

@@ -1027,13 +1027,16 @@ export class DefaultPackageManager implements PackageManager {
 		const accumulator = this.createAccumulator();
 		const globalSettings = this.settingsManager.getGlobalSettings();
 		const projectSettings = this.settingsManager.getProjectSettings();
+		const systemSettings = this.settingsManager.getSystemSettings();
 
 		// Collect all packages with scope (project first so cwd resources win collisions)
 		const allPackages: Array<{ pkg: PackageSource; scope: SourceScope }> = [];
 		for (const pkg of projectSettings.packages ?? []) {
 			allPackages.push({ pkg, scope: "project" });
 		}
-		for (const pkg of globalSettings.packages ?? []) {
+		// System-managed packages load in the user scope, ahead of the user's own entries, so dedupe
+		// keeps the system pin when the user settings declare the same package.
+		for (const pkg of [...(systemSettings.packages ?? []), ...(globalSettings.packages ?? [])]) {
 			allPackages.push({ pkg, scope: "user" });
 		}
 
@@ -2384,7 +2387,8 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private getSystemPackageRoot(): string | undefined {
-		const configuredRoot = getEnv().PI_SYSTEM_PACKAGE_ROOT?.trim() || this.settingsManager.getSystemPackageRoot()?.trim();
+		const configuredRoot =
+			getEnv().PI_SYSTEM_PACKAGE_ROOT?.trim() || this.settingsManager.getSystemPackageRoot()?.trim();
 		const configKey = configuredRoot ?? "";
 		if (this.systemPackageRootConfigKey === configKey) {
 			return this.systemPackageRoot;

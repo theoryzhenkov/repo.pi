@@ -5,6 +5,7 @@
 ### Added
 
 - Added `PI_SYSTEM_PACKAGE_ROOT` / `systemPackageRoot` for resolving user-scope `npm:` packages from a read-only system `node_modules` root before installing them. See [System-managed packages](docs/packages.md#system-managed-packages).
+- Added `PI_SYSTEM_SETTINGS`, a read-only settings layer under the user settings. Its `packages` win by package identity over user entries and load in the user scope. See [System settings layer](docs/settings.md#system-settings-layer).
 
 ## [1.6.1] - 2026-11-25
 
