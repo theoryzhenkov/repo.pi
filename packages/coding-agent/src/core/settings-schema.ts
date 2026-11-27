@@ -304,6 +304,12 @@ export const SettingsSchema = Type.Object(
 					'Command used for npm package lookup and installation, in argv form such as ["mise", "exec", "node@20", "--", "npm"].',
 			}),
 		),
+		systemPackageRoot: Type.Optional(
+			Type.String({
+				description:
+					"Read-only node_modules root holding distro-managed npm packages. User-scope npm packages are resolved from it before installing. PI_SYSTEM_PACKAGE_ROOT takes precedence.",
+			}),
+		),
 		selfUpdateCommand: Type.Optional(
 			Type.Array(Type.String(), {
 				minItems: 1,

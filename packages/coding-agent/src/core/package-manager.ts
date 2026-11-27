@@ -917,6 +917,9 @@ export class DefaultPackageManager implements PackageManager {
 	private builtinExtensions: string[];
 	private globalNpmRoot: string | undefined;
 	private globalNpmRootCommandKey: string | undefined;
+	private systemPackageRoot: string | undefined;
+	private systemPackageRootConfigKey: string | undefined;
+	private warnedSystemPackageRoots = new Set<string>();
 	private progressCallback: ProgressCallback | undefined;
 	private commandOutput: PackageCommandOutput;
 
@@ -1235,7 +1238,7 @@ export class DefaultPackageManager implements PackageManager {
 			// Pinned npm versions are fixed. Pinned git refs are configured checkout targets,
 			// so include them to reconcile an existing clone when the configured ref changes.
 			if (parsed.type === "npm") {
-				if (!parsed.pinned) {
+				if (!parsed.pinned && !this.isSystemManagedNpmSource(parsed, entry.scope)) {
 					npmCandidates.push({ ...entry, parsed });
 				}
 			} else if (parsed.type === "git") {
@@ -1422,6 +1425,9 @@ export class DefaultPackageManager implements PackageManager {
 				}
 
 				if (parsed.type === "npm") {
+					if (this.isSystemManagedNpmSource(parsed, entry.scope)) {
+						return undefined;
+					}
 					const installedPath = this.getNpmInstallPath(parsed, entry.scope);
 					if (!existsSync(installedPath)) {
 						return undefined;
@@ -1506,7 +1512,7 @@ export class DefaultPackageManager implements PackageManager {
 			if (parsed.type === "npm") {
 				let installedPath = this.getNpmInstallPath(parsed, resolvedScope);
 				const needsInstall =
-					!existsSync(installedPath) || !(await this.installedNpmMatchesConfiguredVersion(parsed, installedPath));
+					!existsSync(installedPath) || !this.installedNpmMatchesConfiguredVersion(parsed, installedPath);
 				if (
 					!needsInstall &&
 					resolvedScope === "temporary" &&
@@ -1712,7 +1718,7 @@ export class DefaultPackageManager implements PackageManager {
 		return { type: "local", path: source };
 	}
 
-	private async installedNpmMatchesConfiguredVersion(source: NpmSource, installedPath: string): Promise<boolean> {
+	private installedNpmMatchesConfiguredVersion(source: NpmSource, installedPath: string): boolean {
 		const installedVersion = this.getInstalledNpmVersion(installedPath);
 		if (!installedVersion) {
 			return false;
@@ -2377,7 +2383,66 @@ export class DefaultPackageManager implements PackageManager {
 		}
 	}
 
+	private getSystemPackageRoot(): string | undefined {
+		const configuredRoot = getEnv().PI_SYSTEM_PACKAGE_ROOT?.trim() || this.settingsManager.getSystemPackageRoot()?.trim();
+		const configKey = configuredRoot ?? "";
+		if (this.systemPackageRootConfigKey === configKey) {
+			return this.systemPackageRoot;
+		}
+
+		this.systemPackageRootConfigKey = configKey;
+		this.systemPackageRoot = undefined;
+		if (!configuredRoot) {
+			return undefined;
+		}
+
+		const root = this.resolvePath(configuredRoot);
+		const invalidReason = this.getInvalidSystemPackageRootReason(root);
+		if (invalidReason) {
+			if (!this.warnedSystemPackageRoots.has(root)) {
+				this.warnedSystemPackageRoots.add(root);
+				console.warn(`Warning: ignoring system package root ${root}: ${invalidReason}`);
+			}
+			return undefined;
+		}
+
+		this.systemPackageRoot = root;
+		return root;
+	}
+
+	private getInvalidSystemPackageRootReason(root: string): string | undefined {
+		try {
+			return statSync(root).isDirectory() ? undefined : "path is not a directory";
+		} catch (error) {
+			return error instanceof Error ? error.message : String(error);
+		}
+	}
+
+	/**
+	 * Path of an npm package in the read-only system package root, or undefined when the root is not
+	 * configured or holds no copy that satisfies the configured version. Scoped names resolve to
+	 * `<root>/@scope/name`.
+	 */
+	private getSystemNpmInstallPath(source: NpmSource): string | undefined {
+		const systemRoot = this.getSystemPackageRoot();
+		if (!systemRoot) {
+			return undefined;
+		}
+		const packagePath = this.resolveManagedPath(systemRoot, source.name);
+		return this.installedNpmMatchesConfiguredVersion(source, packagePath) ? packagePath : undefined;
+	}
+
+	private isSystemManagedNpmSource(source: NpmSource, scope: SourceScope): boolean {
+		return scope === "user" && this.getSystemNpmInstallPath(source) !== undefined;
+	}
+
 	private getNpmInstallPath(source: NpmSource, scope: SourceScope): string {
+		if (scope === "user") {
+			const systemPath = this.getSystemNpmInstallPath(source);
+			if (systemPath) {
+				return systemPath;
+			}
+		}
 		const managedPath = this.getManagedNpmInstallPath(source, scope);
 		if (scope !== "user" || existsSync(managedPath)) {
 			return managedPath;

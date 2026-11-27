@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Added `PI_SYSTEM_PACKAGE_ROOT` / `systemPackageRoot` for resolving user-scope `npm:` packages from a read-only system `node_modules` root before installing them. See [System-managed packages](docs/packages.md#system-managed-packages).
+
 ## [1.6.1] - 2026-11-25
 
 ### New Features

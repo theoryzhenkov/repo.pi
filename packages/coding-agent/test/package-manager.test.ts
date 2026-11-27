@@ -78,6 +78,9 @@ describe("DefaultPackageManager", () => {
 	beforeEach(() => {
 		previousOfflineEnv = process.env.PI_OFFLINE;
 		delete process.env.PI_OFFLINE;
+		// A distro-managed host sets these; tests must not see them.
+		vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", "");
+		vi.stubEnv("PI_SYSTEM_SETTINGS", "");
 		tempDir = join(tmpdir(), `pm-test-${Date.now()}-${Math.random().toString(36).slice(2)}`);
 		mkdirSync(tempDir, { recursive: true });
 		agentDir = join(tempDir, "agent");
@@ -1468,6 +1471,163 @@ Content`,
 			vi.spyOn(packageManager as any, "runCommandSync").mockReturnValue("not json");
 
 			expect(packageManager.getInstalledPath("npm:pnpm-pkg", "user")).toBeUndefined();
+		});
+	});
+
+	describe("system package root", () => {
+		interface SystemRootInternals {
+			installParsedSource(...args: unknown[]): Promise<void>;
+			runCommandSync(...args: unknown[]): string;
+			runCommandCapture(...args: unknown[]): Promise<string>;
+			runCommand(...args: unknown[]): Promise<void>;
+		}
+
+		function getInternals(): SystemRootInternals {
+			return packageManager as unknown as SystemRootInternals;
+		}
+
+		function writeNpmPackage(root: string, name: string, version: string, extensionName: string): string {
+			const packageDir = join(root, name);
+			mkdirSync(join(packageDir, "extensions"), { recursive: true });
+			writeFileSync(join(packageDir, "package.json"), JSON.stringify({ name, version }));
+			writeFileSync(join(packageDir, "extensions", extensionName), "export default function() {};");
+			return packageDir;
+		}
+
+		it("resolves user npm packages from PI_SYSTEM_PACKAGE_ROOT without installing", async () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			const packageDir = writeNpmPackage(systemRoot, "system-pkg", "1.0.0", "system.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+			settingsManager.setPackages(["npm:system-pkg"]);
+
+			const internals = getInternals();
+			const installSpy = vi.spyOn(internals, "installParsedSource");
+			const runCommandSyncSpy = vi.spyOn(internals, "runCommandSync");
+
+			const result = await packageManager.resolve();
+
+			expect(
+				result.extensions.some((r) => r.path === join(packageDir, "extensions", "system.ts") && r.enabled),
+			).toBe(true);
+			expect(installSpy).not.toHaveBeenCalled();
+			expect(runCommandSyncSpy).not.toHaveBeenCalled();
+			expect(packageManager.getInstalledPath("npm:system-pkg", "user")).toBe(packageDir);
+		});
+
+		it("resolves scoped npm packages from <root>/@scope/name", async () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			const packageDir = writeNpmPackage(systemRoot, "@viniciosrab/pi-claude-bridge", "2.0.0", "bridge.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+			settingsManager.setPackages(["npm:@viniciosrab/pi-claude-bridge@2.0.0"]);
+
+			const installSpy = vi.spyOn(getInternals(), "installParsedSource");
+
+			const result = await packageManager.resolve();
+
+			expect(
+				result.extensions.some((r) => r.path === join(packageDir, "extensions", "bridge.ts") && r.enabled),
+			).toBe(true);
+			expect(installSpy).not.toHaveBeenCalled();
+			expect(packageManager.getInstalledPath("npm:@viniciosrab/pi-claude-bridge@2.0.0", "user")).toBe(packageDir);
+		});
+
+		it("does not use the system root for project scope", () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			writeNpmPackage(systemRoot, "system-pkg", "1.0.0", "system.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+
+			expect(packageManager.getInstalledPath("npm:system-pkg", "project")).toBeUndefined();
+		});
+
+		it("lets PI_SYSTEM_PACKAGE_ROOT override systemPackageRoot from settings", async () => {
+			const settingsRoot = join(tempDir, "settings-system", "node_modules");
+			const envRoot = join(tempDir, "env-system", "node_modules");
+			const settingsPackageDir = writeNpmPackage(settingsRoot, "override-pkg", "1.0.0", "settings.ts");
+			const envPackageDir = writeNpmPackage(envRoot, "override-pkg", "1.0.0", "env.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", envRoot);
+			settingsManager = SettingsManager.inMemory({
+				systemPackageRoot: settingsRoot,
+				packages: ["npm:override-pkg"],
+			});
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+
+			const result = await packageManager.resolve();
+
+			expect(
+				result.extensions.some((r) => r.path === join(envPackageDir, "extensions", "env.ts") && r.enabled),
+			).toBe(true);
+			expect(result.extensions.some((r) => r.path === join(settingsPackageDir, "extensions", "settings.ts"))).toBe(
+				false,
+			);
+		});
+
+		it("uses systemPackageRoot from settings when the env var is unset", () => {
+			const settingsRoot = join(tempDir, "settings-system", "node_modules");
+			const packageDir = writeNpmPackage(settingsRoot, "settings-pkg", "1.0.0", "settings.ts");
+			settingsManager = SettingsManager.inMemory({ systemPackageRoot: settingsRoot });
+			packageManager = new DefaultPackageManager({ cwd: tempDir, agentDir, settingsManager });
+
+			expect(packageManager.getInstalledPath("npm:settings-pkg", "user")).toBe(packageDir);
+		});
+
+		it("installs to the user root when a pinned system package has the wrong version", async () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			const userRoot = join(agentDir, "npm", "node_modules");
+			const systemPackageDir = writeNpmPackage(systemRoot, "pinned-pkg", "1.0.0", "system.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+			settingsManager.setPackages(["npm:pinned-pkg@2.0.0"]);
+
+			const installSpy = vi.spyOn(getInternals(), "installParsedSource").mockImplementation(async () => {
+				writeNpmPackage(userRoot, "pinned-pkg", "2.0.0", "user.ts");
+			});
+
+			const result = await packageManager.resolve();
+
+			expect(installSpy).toHaveBeenCalledTimes(1);
+			expect(result.extensions.some((r) => r.path === join(userRoot, "pinned-pkg", "extensions", "user.ts"))).toBe(
+				true,
+			);
+			expect(result.extensions.some((r) => r.path === join(systemPackageDir, "extensions", "system.ts"))).toBe(
+				false,
+			);
+			expect(packageManager.getInstalledPath("npm:pinned-pkg@2.0.0", "user")).toBe(join(userRoot, "pinned-pkg"));
+		});
+
+		it("does not report or install updates for system-managed npm packages", async () => {
+			const systemRoot = join(tempDir, "system", "node_modules");
+			writeNpmPackage(systemRoot, "system-update-pkg", "1.0.0", "system.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", systemRoot);
+			settingsManager.setPackages(["npm:system-update-pkg"]);
+
+			const internals = getInternals();
+			const runCommandCaptureSpy = vi.spyOn(internals, "runCommandCapture").mockResolvedValue('"2.0.0"');
+			const runCommandSpy = vi.spyOn(internals, "runCommand").mockResolvedValue(undefined);
+
+			await packageManager.update();
+			const updates = await packageManager.checkForAvailableUpdates();
+
+			expect(updates).toEqual([]);
+			expect(runCommandCaptureSpy).not.toHaveBeenCalled();
+			expect(runCommandSpy).not.toHaveBeenCalled();
+		});
+
+		it("ignores an invalid system package root and warns", async () => {
+			const invalidRoot = join(tempDir, "missing-system-root");
+			const userRoot = join(agentDir, "npm", "node_modules");
+			const userPackageDir = writeNpmPackage(userRoot, "fallback-pkg", "1.0.0", "user.ts");
+			vi.stubEnv("PI_SYSTEM_PACKAGE_ROOT", invalidRoot);
+			settingsManager.setPackages(["npm:fallback-pkg"]);
+
+			const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+			const installSpy = vi.spyOn(getInternals(), "installParsedSource");
+
+			const result = await packageManager.resolve();
+
+			expect(
+				result.extensions.some((r) => r.path === join(userPackageDir, "extensions", "user.ts") && r.enabled),
+			).toBe(true);
+			expect(installSpy).not.toHaveBeenCalled();
+			expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining("ignoring system package root"));
 		});
 	});
 

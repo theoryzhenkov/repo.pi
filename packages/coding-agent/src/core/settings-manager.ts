@@ -1048,6 +1048,10 @@ export class SettingsManager {
 		return this.settings.npmCommand ? [...this.settings.npmCommand] : undefined;
 	}
 
+	getSystemPackageRoot(): string | undefined {
+		return this.settings.systemPackageRoot;
+	}
+
 	setNpmCommand(command: string[] | undefined): void {
 		this.globalSettings.npmCommand = command ? [...command] : undefined;
 		this.markModified("npmCommand");

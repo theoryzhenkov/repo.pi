@@ -41,6 +41,12 @@ Pi caches `-e` packages under `~/.pi/agent/tmp/extensions/` and checks them on e
 
 Versioned npm specifications are pinned. Git tags and commits are also pinned; package updates reconcile the checkout but do not move a configured ref.
 
+### System-managed packages
+
+A distro or Nix configuration can provide npm packages in a read-only `node_modules` directory. Set `PI_SYSTEM_PACKAGE_ROOT` (or `systemPackageRoot` in `settings.json`; the environment variable takes precedence) to that directory. For user-scope `npm:` sources, Pi looks for `<root>/<name>` first, including scoped names such as `<root>/@scope/name`, and uses it when its version satisfies the configured spec. In that case Pi does not install the package and `pi update` skips it. When the root lacks the package or has a different version than a pinned spec, Pi falls back to the writable user install. A root that is missing or not a directory is ignored with a warning.
+
+To also control which packages are requested, set `PI_SYSTEM_SETTINGS` to a JSON settings file with a `packages` list. See [Settings](settings.md#system-settings-layer).
+
 Relative local paths resolve from the settings file that contains them. A file path loads one extension. A directory follows normal package discovery rules.
 
 ## Create a package
